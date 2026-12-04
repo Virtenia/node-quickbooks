@@ -106,6 +106,7 @@ function QuickBooks(consumerKey, consumerSecret, token, tokenSecret, realmId, us
   this.minorversion = eval(prefix + 'minorversion') || 75;
   this.oauthversion = eval(prefix + 'oauthversion') || '1.0a';
   this.refreshToken = eval(prefix + 'refreshToken') || null;
+  this.onRequestComplete = prefix ? consumerKey.onRequestComplete : undefined;
   if (!eval(prefix + 'tokenSecret') && this.oauthversion !== '2.0') {
     throw new Error('tokenSecret not defined');
   }
@@ -2317,6 +2318,25 @@ module.responseBody = function (res) {
   return body
 }
 
+module.isReadOnlyRequest = function (verb, url, body) {
+  if (verb === 'get') {
+    return url !== QuickBooks.RECONNECT_URL && url !== QuickBooks.DISCONNECT_URL && url !== QuickBooks.REVOKE_URL
+  }
+  if (verb !== 'post' || url !== '/batch') return false
+
+  var items = body && body.BatchItemRequest
+  if (!Array.isArray(items) || !items.length || 'toJSON' in items) return false
+  for (var i = 0; i < items.length; i++) {
+    var item = Object.getOwnPropertyDescriptor(items, i)?.value
+    if (!item || typeof item !== 'object' || 'toJSON' in item || Object.keys(item).length !== 2) return false
+    var id = Object.getOwnPropertyDescriptor(item, 'bId')
+    var query = Object.getOwnPropertyDescriptor(item, 'Query')
+    if (!id?.enumerable || typeof id.value !== 'string' || !id.value.trim() ||
+        !query?.enumerable || typeof query.value !== 'string' || !query.value.trim()) return false
+  }
+  return true
+}
+
 module.request = function (context, verb, options, entity, callback) {
   var url = context.endpoint + context.realmId + options.url
   if (options.url === QuickBooks.RECONNECT_URL || options.url == QuickBooks.DISCONNECT_URL || options.url === QuickBooks.REVOKE_URL || options.url === QuickBooks.USER_INFO_URL) {
@@ -2390,7 +2410,30 @@ module.request = function (context, verb, options, entity, callback) {
     opts.headers = _.extend(opts.headers, form.getHeaders());
   }
 
+  var onRequestComplete = context.onRequestComplete
+  var readOnly = false, startedAt
+  function observe(res) {
+    if (startedAt === undefined) return
+    var observation = { httpRequestElapsedMs: performance.now() - startedAt, readOnly: readOnly }
+    if (res && typeof res.status === 'number') observation.httpResponseStatus = res.status
+    try {
+      var result = onRequestComplete(observation)
+      if (result != null) Promise.resolve(result).catch(function () {})
+    } catch (e) {
+      // The observer must not affect response delivery.
+    }
+  }
+
+  if (typeof onRequestComplete === 'function') {
+    try {
+      readOnly = module.isReadOnlyRequest(verb, options.url, opts.data)
+    } catch (e) {
+      // A batch with unreadable fields is ineligible for replay.
+    }
+    startedAt = performance.now()
+  }
   Promise.resolve(axios(opts)).then(function (res) {
+    observe(res)
     var body = module.responseBody(res);
     if ('production' !== process.env.NODE_ENV && context.debug) {
       console.log('invoking endpoint: ' + url)
@@ -2418,6 +2461,7 @@ module.request = function (context, verb, options, entity, callback) {
     }
   }, function (err) {
     var res = err.response;
+    observe(res)
     var body = module.responseBody(res);
     if ('production' !== process.env.NODE_ENV && context.debug) {
       console.log('invoking endpoint: ' + url)

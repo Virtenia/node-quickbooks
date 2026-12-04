@@ -1733,10 +1733,17 @@ declare namespace QuickBooks {
     debug?: boolean;
     minorversion?: number | string | null;
     refreshToken?: string | null;
+    onRequestComplete?: (observation: RequestObservation) => void;
   } & (
     | { oauthversion: '2.0'; tokenSecret?: string | false | null }
     | { oauthversion?: '1.0' | '1.0a'; tokenSecret: string }
   );
+
+  export interface RequestObservation {
+    httpRequestElapsedMs: number;
+    httpResponseStatus?: number;
+    readOnly: boolean;
+  }
 
   export interface MetaData {
     CreateTime?: string;
@@ -1866,6 +1873,7 @@ declare namespace QuickBooks {
   }
 
   export type BatchItemRequest =
+    | { bId: string; Query: string }
     | { bId: string; query: string; operation?: 'query' }
     | { bId: string; operation: 'create' | 'update' | 'delete'; [entity: string]: unknown };
   export type QuickBooksBatchItem = {

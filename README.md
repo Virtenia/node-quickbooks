@@ -107,6 +107,29 @@ Applications may manage refresh themselves. When used, `refreshAccessToken` repl
 both instance tokens only after a successful response containing nonempty access
 and refresh tokens; the application remains responsible for persisting them.
 
+#### Request completion hook
+
+Pass `onRequestComplete` in the object-form constructor config to observe each
+settled call through the shared transport, including each `fetchAll` page. The hook runs
+before the SDK delivers the result. A call that follows redirects produces one
+observation. OAuth discovery, token refresh, and token revocation use separate
+request paths.
+
+```javascript
+var qbo = new QuickBooks({ ...config, onRequestComplete: function (observation) {
+  metrics.record(observation)
+} })
+```
+
+- `httpRequestElapsedMs` is the monotonic elapsed time from the Axios call through settlement.
+- `httpResponseStatus` is the HTTP status, including non-2xx responses. The property is absent when Axios supplies no response.
+- `readOnly` is `true` for read-only GETs and nonempty batches made up entirely of `bId`/`Query` items. Legacy reconnect and disconnect GETs, writes, and unrecognized batch items report `false`.
+
+The SDK ignores hook exceptions and promise rejections. Application retry logic
+must associate each observation with the operation that produced it when calls
+overlap on one client. Repeating a `fetchAll` operation starts from its original
+page.
+
 #### Query
 
 `findEntities(entityType, criteria, opts, callback)` accepts `opts.qs` for query

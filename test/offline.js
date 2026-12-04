@@ -63,6 +63,161 @@ describe('Offline merge regressions', function () {
     });
   }
 
+  describe('request completion hook', function () {
+    var observations, unobservedClient;
+
+    function observe(onRequestComplete) {
+      qbo = new QuickBooks({
+        consumerKey: 'key', consumerSecret: 'secret', token: 'token', realmId: 'realm',
+        useSandbox: true, oauthversion: '2.0', onRequestComplete: onRequestComplete
+      });
+      qbo.endpoint = endpoint;
+    }
+
+    beforeEach(function () {
+      observations = [];
+      unobservedClient = qbo;
+      observe(function (observation) { observations.push(observation); });
+    });
+
+    function assertObservations(expected) {
+      assert.deepStrictEqual(observations.map(function (observation) {
+        var { httpRequestElapsedMs, ...fields } = observation;
+        assert.ok(Number.isFinite(httpRequestElapsedMs) && httpRequestElapsedMs >= 0);
+        return fields;
+      }), expected);
+    }
+
+    it('observes every fetchAll page before the query callback', async function () {
+      reply = function () {
+        var first = requests.length === 1;
+        return { body: { QueryResponse: { Invoice: first ? [{ Id: '1' }] : [], maxResults: first ? 1 : 0 } } };
+      };
+      var result = await new Promise(function (resolve) {
+        qbo.findInvoices({ fetchAll: true, limit: 1 }, function (err, data) {
+          resolve({ err: err, data: data, observationsAtCallback: observations.length });
+        });
+      });
+      assert.ifError(result.err);
+      assert.deepStrictEqual(result.data.QueryResponse.Invoice, [{ Id: '1' }]);
+      assert.strictEqual(requests.length, 2);
+      assert.strictEqual(result.observationsAtCallback, 2);
+      assertObservations([
+        { httpResponseStatus: 200, readOnly: true },
+        { httpResponseStatus: 200, readOnly: true }
+      ]);
+    });
+
+    [
+      { status: 503, body: { message: 'Unavailable' }, format: 'JSON' },
+      { status: 504, body: '<h1>Gateway Timeout</h1>', type: 'text/html', format: 'HTML' },
+      { status: 503, body: '', format: 'empty' }
+    ].forEach(function (failure) {
+      it('observes a later page with HTTP ' + failure.status + ' and ' + failure.format + ' body', async function () {
+        reply = function () {
+          return requests.length === 1
+            ? { body: { QueryResponse: { Invoice: [{ Id: '1' }], maxResults: 1 } } }
+            : failure;
+        };
+        var result = await call('findInvoices', [{ fetchAll: true, limit: 1 }]);
+        if (failure.format === 'JSON') assert.deepStrictEqual(result.err, failure.body);
+        if (failure.format === 'HTML') assert.strictEqual(result.err.message, failure.body);
+        if (failure.format === 'empty') assert.ok(result.err instanceof Error);
+        assert.strictEqual(result.res, undefined);
+        assert.strictEqual(requests.length, 2);
+        assertObservations([
+          { httpResponseStatus: 200, readOnly: true },
+          { httpResponseStatus: failure.status, readOnly: true }
+        ]);
+      });
+    });
+
+    it('observes an HTTP error accepted by Axios', async function () {
+      var axios = require('axios'), validateStatus = axios.defaults.validateStatus;
+      var body = { message: 'Unavailable' };
+      reply = function () { return { status: 503, body: body }; };
+      try {
+        axios.defaults.validateStatus = function () { return true; };
+        var result = await call('findInvoices', [{}]);
+        assert.deepStrictEqual(result.err, body);
+        assertObservations([{ httpResponseStatus: 503, readOnly: true }]);
+      } finally {
+        axios.defaults.validateStatus = validateStatus;
+      }
+    });
+
+    it('omits the status on a dropped connection', async function () {
+      reply = function () { return { disconnect: true }; };
+      var result = await call('findInvoices', [{}]);
+      assert.strictEqual(result.err.code, 'ECONNRESET');
+      assertObservations([{ readOnly: true }]);
+    });
+
+    it('classifies only recognized read requests as read-only', async function () {
+      var query = { bId: 'q', Query: 'select * from Invoice' };
+      var write = { bId: 'w', operation: 'create', Invoice: {} };
+      var batches = [
+        [query, { ...query, bId: 'q2' }], [write], [query, write], [], [null], Array(1),
+        [{ ...query, operation: 'create' }], [{ ...query, Invoice: {} }], [{ ...query, Query: ' ' }],
+        [{ bId: 'q', query: query.Query }], [{ ...query, toJSON: function () { return write; } }],
+        [{ bId: 'q', get Query() { return query.Query; } }]
+      ];
+      for (var items of batches) {
+        var result = await call('batch', [items]);
+        assert.ifError(result.err);
+        assert.deepStrictEqual(JSON.parse(requests.at(-1).body), { BatchItemRequest: JSON.parse(JSON.stringify(items)) });
+      }
+      await call('createInvoice', [{}]);
+      QuickBooks.RECONNECT_URL = endpoint + 'reconnect';
+      QuickBooks.DISCONNECT_URL = endpoint + 'disconnect';
+      reply = function (request) {
+        var root = request.url.pathname === '/reconnect' ? 'ReconnectResponse' : 'PlatformResponse';
+        return { type: 'application/xml', body: '<' + root + '><ErrorCode>0</ErrorCode></' + root + '>' };
+      };
+      assert.ifError((await call('reconnect', [])).err);
+      assert.ifError((await call('disconnect', [])).err);
+      assertObservations(requests.map(function (_, i) { return { httpResponseStatus: 200, readOnly: i === 0 }; }));
+    });
+
+    it('keeps observations local to the configured client', async function () {
+      reply = function () { return { body: { Invoice: { Id: '1' } } }; };
+      await Promise.all([
+        call('getInvoice', ['1']),
+        new Promise(function (resolve, reject) {
+          unobservedClient.getInvoice('1', function (err) { return err ? reject(err) : resolve(); });
+        })
+      ]);
+      assert.strictEqual(requests.length, 2);
+      assertObservations([{ httpResponseStatus: 200, readOnly: true }]);
+    });
+
+    [
+      function () { throw new Error('observer failed'); },
+      function () { return Promise.reject(new Error('observer failed')); },
+      function () { return new Promise(function () {}); }
+    ].forEach(function (hook, i) {
+      it('preserves success and fault callbacks when the hook ' + ['throws', 'rejects', 'stays pending'][i], async function () {
+        var order = [];
+        observe(function () { order.push('hook'); return hook(); });
+        var fault = { Fault: { Error: [{ Message: 'Unavailable' }] } };
+        reply = function () {
+          return requests.length === 1 ? { body: { Invoice: { Id: '1' } } } : { status: 503, body: fault };
+        };
+        function getInvoice() {
+          return new Promise(function (resolve) {
+            assert.strictEqual(qbo.getInvoice('1', function (err, data, res) {
+              order.push('callback');
+              resolve({ err: err, data: data, status: res && res.status });
+            }), undefined);
+          });
+        }
+        assert.deepStrictEqual(await getInvoice(), { err: null, data: { Id: '1' }, status: 200 });
+        assert.deepStrictEqual(await getInvoice(), { err: fault, data: null, status: 503 });
+        assert.deepStrictEqual(order, ['hook', 'callback', 'hook', 'callback']);
+      });
+    });
+  });
+
   [
     ['sendEstimatePdf', 'estimate', 'Estimate'],
     ['sendInvoicePdf', 'invoice', 'Invoice'],

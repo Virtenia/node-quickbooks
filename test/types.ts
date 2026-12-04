@@ -212,12 +212,24 @@ qbo.voidPayment({ Id: '1', SyncToken: '0' }, (err, payment) => {
 qbo.batch(
   [
     { bId: 'count', query: 'select count(*) from Invoice' },
+    { bId: 'query', Query: 'select * from Invoice' },
     { bId: 'write', operation: 'create', Invoice: { CustomerRef: ref, Line: [] } },
   ],
   () => {}
 );
 // @ts-expect-error invalid batch operations
 qbo.batch([{ bId: '1', operation: 'unsupported' }], () => {});
+
+new QuickBooks({
+  consumerKey: 'key', consumerSecret: 'secret', token: 'token', realmId: 'realm', oauthversion: '2.0',
+  async onRequestComplete(observation) {
+    const elapsed: number = observation.httpRequestElapsedMs;
+    const status: number | undefined = observation.httpResponseStatus;
+    const readOnly: boolean = observation.readOnly;
+    // @ts-expect-error observations expose only scalar metadata
+    observation.response;
+  },
+});
 
 const changes: ChangeDataCaptureQueryResponse = { Invoice: [{ Id: '1', status: 'Deleted' }] };
 for (const invoice of changes.Invoice || []) {
