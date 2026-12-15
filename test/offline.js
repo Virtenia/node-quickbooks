@@ -579,6 +579,68 @@ describe('Offline merge regressions', function () {
     assert.strictEqual(requests[0].url.searchParams.get('requestid'), 'create-id');
   });
 
+  // Single reads with options are reached through the internal module, as consuming apps do.
+  it('sends caller query options on single reads', async function () {
+    var internal = require.cache[require.resolve('../index')];
+    reply = function () { return { body: { Invoice: { Id: '1' } } }; };
+    var result = await new Promise(function (resolve) {
+      internal.read(qbo, 'invoice', '1', function (err, data) { resolve({ err: err, data: data }); }, {
+        qs: { include: 'invoiceLink,enhancedAllCustomFields' }
+      });
+    });
+    assert.ifError(result.err);
+    assert.strictEqual(result.data.Id, '1');
+    assert.strictEqual(requests[0].method, 'GET');
+    assert.strictEqual(requests[0].url.pathname, '/realm/invoice/1');
+    assert.strictEqual(requests[0].url.searchParams.get('include'), 'invoiceLink,enhancedAllCustomFields');
+    assert.strictEqual(requests[0].url.searchParams.get('minorversion'), '75');
+  });
+
+  it('keeps reused single-read options unchanged across clients', async function () {
+    var internal = require.cache[require.resolve('../index')];
+    var qbo80 = new QuickBooks('key', 'secret', 'token', false, 'realm', true, false, 80, '2.0', 'refresh');
+    qbo80.endpoint = endpoint;
+    reply = function () { return { body: { Invoice: { Id: '1' } } }; };
+    var options = { qs: { include: 'enhancedAllCustomFields' }, headers: { 'X-Custom': 'read-header' } };
+    function read(client) {
+      return new Promise(function (resolve) {
+        internal.read(client, 'invoice', '1', function (err) { resolve(err); }, options);
+      });
+    }
+    assert.ifError(await read(qbo));
+    assert.ifError(await read(qbo80));
+    assert.deepStrictEqual(options, { qs: { include: 'enhancedAllCustomFields' }, headers: { 'X-Custom': 'read-header' } });
+    assert.deepStrictEqual(requests.map(function (request) {
+      return request.url.searchParams.get('minorversion');
+    }), ['75', '80']);
+    requests.forEach(function (request) {
+      assert.strictEqual(request.url.searchParams.get('include'), 'enhancedAllCustomFields');
+      assert.strictEqual(request.headers['x-custom'], 'read-header');
+    });
+  });
+
+  it('keeps single reads without options unchanged', async function () {
+    reply = function () { return { body: { Invoice: { Id: '1' } } }; };
+    var result = await call('getInvoice', ['1']);
+    assert.ifError(result.err);
+    assert.strictEqual(result.data.Id, '1');
+    assert.strictEqual(requests[0].url.pathname, '/realm/invoice/1');
+    assert.strictEqual(requests[0].url.searchParams.get('include'), null);
+    assert.strictEqual(requests[0].url.searchParams.get('minorversion'), '75');
+  });
+
+  it('treats null single-read options as omitted', async function () {
+    var internal = require.cache[require.resolve('../index')];
+    reply = function () { return { body: { Invoice: { Id: '1' } } }; };
+    var result = await new Promise(function (resolve) {
+      internal.read(qbo, 'invoice', '1', function (err, data) { resolve({ err: err, data: data }); }, null);
+    });
+    assert.ifError(result.err);
+    assert.strictEqual(result.data.Id, '1');
+    assert.strictEqual(requests[0].url.pathname, '/realm/invoice/1');
+    assert.strictEqual(requests[0].url.searchParams.get('minorversion'), '75');
+  });
+
   it('returns PDF downloads as binary Buffers', async function () {
     var pdf = Buffer.from([37, 80, 68, 70, 255, 0, 10]);
     reply = function () { return { type: 'application/pdf', body: pdf }; };
