@@ -2508,10 +2508,15 @@ module.create = function (context, entityName, entity, callback) {
   module.request(context, 'post', { url: url }, entity, module.unwrap(callback, entityName))
 }
 
-module.read = function (context, entityName, id, callback) {
+module.read = function (context, entityName, id, callback, opts) {
+  // Callers may pass null for no options; treat it like an omitted argument.
+  opts = opts || {}
   var url = '/' + entityName.toLowerCase()
   if (id) url = url + '/' + id
-  module.request(context, 'get', { url: url }, null, module.unwrap(callback, entityName))
+  // module.request writes defaults and the Authorization header into qs and headers,
+  // so copy them to keep a caller's reused options unchanged between clients.
+  var request = { ...opts, qs: { ...opts.qs }, headers: { ...opts.headers }, url: url }
+  module.request(context, 'get', request, null, module.unwrap(callback, entityName))
 }
 
 module.update = function (context, entityName, entity, callback, opts = {}) {
